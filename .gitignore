@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+checkpoints/
+weights/
+*.pt
+*.safetensors
+*.pb.gz
+.DS_Store

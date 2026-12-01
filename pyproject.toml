@@ -1,0 +1,21 @@
+[project]
+name = "blitz-engine"
+version = "0.1.0"
+description = "NVIDIA Dory-inspired latent-recurrent <2ms chess neural engine with plug-and-play features and Lc0 distillation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "chess>=1.10.0",
+    "datasets>=2.19.0",
+    "huggingface_hub>=0.23.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.7.0",
+    "safetensors>=0.4.3",
+    "torch>=2.2.0",
+    "zstandard>=0.22.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
