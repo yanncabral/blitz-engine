@@ -16,6 +16,9 @@ import sys
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+# Keep Triton FP fusion enabled and silence Triton 3.9's unset default warning before importing torch
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 import chess
 import numpy as np
 import torch

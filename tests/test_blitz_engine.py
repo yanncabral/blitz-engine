@@ -12,6 +12,7 @@ from checkpoint_manager import (
     BaseCheckpointManager,
     HuggingFaceCheckpointManager,
     LocalCheckpointManager,
+    align_optimizer_and_grads,
 )
 from distill import compute_distillation_loss, fen_to_tensors, main as distill_main
 from features import (
@@ -393,3 +394,88 @@ def test_real_lc0_teacher_and_end_to_end_distill_resume_and_infer(tmp_path: Path
 
         bench = engine.benchmark_latency(loops=1, warmup=2, iterations=5)
         assert bench["mean_ms"] > 0.0
+
+
+def test_channels_last_fused_adam_resume_surgery_and_grad_alignment(tmp_path: Path) -> None:
+    if torch.cuda.is_available():
+        accel_dev = torch.device("cuda")
+        use_fused = True
+    elif torch.backends.mps.is_available():
+        accel_dev = torch.device("mps")
+        use_fused = True
+    else:
+        accel_dev = torch.device("cpu")
+        use_fused = False
+
+    # 1) Save checkpoint from 26-channel (`DEFAULT_FEATURES` + `is_black`) `channels_last` model
+    m1 = BlitzEngine(
+        BlitzEngineConfig(feature_names=[*DEFAULT_FEATURES, "is_black"], channels=64)
+    ).to(device=accel_dev, memory_format=torch.channels_last)
+    opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3, fused=use_fused)
+    x1 = torch.randn(2, m1.in_channels, 8, 8, device=accel_dev).to(
+        memory_format=torch.channels_last
+    )
+    p1, v1 = m1(x1, num_loops=1)
+    (p1.sum() + v1.sum()).backward()
+    align_optimizer_and_grads(opt1)
+    opt1.step()
+
+    mgr1 = LocalCheckpointManager(local_dir=tmp_path)
+    mgr1.save_checkpoint(
+        model=m1,
+        optimizer=opt1,
+        scheduler=None,
+        scaler=None,
+        global_step=1,
+        samples_seen=2,
+        dataset_offset=2,
+    )
+    mgr1.close()
+
+    # 2) Resume into 25-channel (`DEFAULT_FEATURES`) `channels_last` model with Weight Surgery + fused AdamW
+    m2 = BlitzEngine(BlitzEngineConfig(feature_names=list(DEFAULT_FEATURES), channels=64)).to(
+        device=accel_dev, memory_format=torch.channels_last
+    )
+    opt2 = torch.optim.AdamW(m2.parameters(), lr=1e-3, fused=use_fused)
+    mgr2 = LocalCheckpointManager(local_dir=tmp_path)
+    resumed = mgr2.auto_resume(model=m2, optimizer=opt2, device=accel_dev)
+    mgr2.close()
+    assert resumed.resumed is True
+    assert resumed.surgery_report.get("performed_surgery") is True
+
+    x2 = torch.randn(2, m2.in_channels, 8, 8, device=accel_dev).to(
+        memory_format=torch.channels_last
+    )
+    p2, v2 = m2(x2, num_loops=2)
+    (p2.sum() + v2.sum()).backward()
+
+    # Simulate `torch.compile` backward allocating contiguous gradients for `channels_last` conv weights
+    m2.input_block.stem_conv.weight.grad = torch.randn(
+        m2.input_block.stem_conv.weight.shape, device=accel_dev
+    ).contiguous()
+    m2.output_block.policy_conv.weight.grad = torch.empty_strided(
+        m2.output_block.policy_conv.weight.shape,
+        (32 * 64 // 32, 1, 1, 1),
+        device=accel_dev,
+    ).normal_()
+
+    align_optimizer_and_grads(opt2)
+    opt2.step()
+
+    for p in m2.parameters():
+        assert p.grad is not None
+        assert p.stride() == p.grad.stride()
+        assert opt2.state[p]["exp_avg"].stride() == p.stride()
+        assert opt2.state[p]["exp_avg_sq"].stride() == p.stride()
+
+    # 3) Cross-hardware resume: accelerator `fused=True` checkpoint -> CPU `fused=False` optimizer
+    m_cpu = BlitzEngine(BlitzEngineConfig(feature_names=list(DEFAULT_FEATURES), channels=64))
+    opt_cpu = torch.optim.AdamW(m_cpu.parameters(), lr=1e-3, fused=False)
+    mgr_cpu = LocalCheckpointManager(local_dir=tmp_path)
+    mgr_cpu.auto_resume(model=m_cpu, optimizer=opt_cpu, device="cpu")
+    mgr_cpu.close()
+    assert not opt_cpu.param_groups[0].get("fused", False)
+    p_cpu, v_cpu = m_cpu(torch.randn(2, m_cpu.in_channels, 8, 8), num_loops=1)
+    (p_cpu.sum() + v_cpu.sum()).backward()
+    align_optimizer_and_grads(opt_cpu)
+    opt_cpu.step()

@@ -14,9 +14,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import io
+import os
 import statistics
 import time
 from typing import Sequence
+
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 import chess
 import chess.pgn

@@ -30,6 +30,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
+# Keep Triton FP fusion enabled and silence Triton 3.9's unset default warning before importing torch
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 import chess
 import chess.pgn
 import torch
@@ -43,6 +46,7 @@ from checkpoint_manager import (
     BaseCheckpointManager,
     HuggingFaceCheckpointManager,
     ResumeState,
+    align_optimizer_and_grads,
 )
 from features import (
     DEFAULT_FEATURES,
@@ -704,6 +708,7 @@ class Trainer:
                     for k, v in step_metrics.items():
                         accum_metrics[k] = accum_metrics.get(k, 0.0) + float(v) / hw.grad_accum_steps
 
+                align_optimizer_and_grads(optimizer)
                 if scaler is not None and scaler.is_enabled():
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=1.0)

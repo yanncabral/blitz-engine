@@ -53,7 +53,7 @@ def unwrap_model(model: torch.nn.Module) -> BlitzEngine:
 def _clone_to_cpu(obj: Any) -> Any:
     """Recursively detach and clone tensors to CPU memory so background I/O never races GPU ops."""
     if torch.is_tensor(obj):
-        return obj.detach().to(device="cpu").clone()
+        return obj.detach().to(device="cpu").clone(memory_format=torch.preserve_format)
     if isinstance(obj, dict):
         return {k: _clone_to_cpu(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -63,13 +63,66 @@ def _clone_to_cpu(obj: Any) -> Any:
     return obj
 
 
+def align_optimizer_and_grads(optimizer: torch.optim.Optimizer) -> None:
+    """Align `grad`, `exp_avg`, `exp_avg_sq`, and `step` to each parameter's dtype, device, and stride.
+
+    PyTorch's fused AdamW C++/CUDA kernel (`torch._fused_adamw_`) requires strict equality of
+    `dtype`, `device`, and memory layout/strides across `(param, grad, exp_avg, exp_avg_sq)`.
+    This guarantees exact stride alignment when combining `channels_last` 4D conv weights,
+    `torch.compile` backward passes, Weight Surgery, and cross-device checkpoint `auto_resume`.
+    """
+    for group in optimizer.param_groups:
+        is_fused_or_capturable = bool(group.get("fused")) or bool(group.get("capturable"))
+        for param in group["params"]:
+            if not torch.is_tensor(param):
+                continue
+
+            grad = param.grad
+            if grad is not None and not grad.is_sparse:
+                if (
+                    grad.device != param.device
+                    or grad.dtype != param.dtype
+                    or grad.stride() != param.stride()
+                ):
+                    aligned_grad = torch.empty_strided(
+                        param.shape, param.stride(), dtype=param.dtype, device=param.device
+                    )
+                    aligned_grad.copy_(grad)
+                    param.grad = aligned_grad
+
+            p_state = optimizer.state.get(param)
+            if not isinstance(p_state, dict):
+                continue
+
+            for buf_key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                buf = p_state.get(buf_key)
+                if torch.is_tensor(buf) and buf.shape == param.shape:
+                    if (
+                        buf.device != param.device
+                        or buf.dtype != param.dtype
+                        or buf.stride() != param.stride()
+                    ):
+                        aligned_buf = torch.empty_strided(
+                            param.shape, param.stride(), dtype=param.dtype, device=param.device
+                        )
+                        aligned_buf.copy_(buf)
+                        p_state[buf_key] = aligned_buf
+
+            step_val = p_state.get("step")
+            if torch.is_tensor(step_val):
+                step_dev = param.device if is_fused_or_capturable else torch.device("cpu")
+                if step_val.device != step_dev or step_val.dtype != torch.float32:
+                    p_state["step"] = step_val.to(device=step_dev, dtype=torch.float32)
+
+
 def _adapt_optimizer_state_for_surgery(
     opt_state_dict: dict[str, Any],
     optimizer: torch.optim.Optimizer,
+    stem_param: torch.nn.Parameter,
     old_manifest: Sequence[str] | None,
     new_manifest: Sequence[str],
 ) -> dict[str, Any]:
-    """Adapt AdamW momentum buffers if `stem_conv.weight` grew due to new plug-and-play features."""
+    """Adapt AdamW momentum buffers if `stem_conv.weight` changed due to plug-and-play features."""
     state = opt_state_dict.get("state", {})
     if not state:
         return opt_state_dict
@@ -86,24 +139,28 @@ def _adapt_optimizer_state_for_surgery(
         return opt_state_dict
 
     for pid, param in zip(saved_param_ids, live_params):
+        if param is not stem_param:
+            continue
         p_state = state.get(pid)
         if not isinstance(p_state, dict):
             continue
         for buf_name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
             buf = p_state.get(buf_name)
-            if not torch.is_tensor(buf) or buf.shape == param.shape:
+            if not torch.is_tensor(buf) or buf.ndim != 4 or buf.shape[0] != param.shape[0]:
                 continue
-            if buf.ndim == 4 and param.ndim == 4 and buf.shape[0] == param.shape[0]:
-                adapted = torch.zeros(param.shape, dtype=buf.dtype, device=buf.device)
-                if old_manifest is not None and len(old_manifest) == buf.shape[1]:
-                    old_map = {name: i for i, name in enumerate(old_manifest)}
-                    for new_i, name in enumerate(new_manifest):
-                        if name in old_map:
-                            adapted[:, new_i] = buf[:, old_map[name]]
-                else:
-                    common = min(buf.shape[1], param.shape[1])
-                    adapted[:, :common] = buf[:, :common]
-                p_state[buf_name] = adapted
+            adapted = torch.empty_strided(
+                param.shape, param.stride(), dtype=buf.dtype, device=buf.device
+            )
+            adapted.zero_()
+            if old_manifest is not None and len(old_manifest) == buf.shape[1]:
+                old_map = {name: i for i, name in enumerate(old_manifest)}
+                for new_i, name in enumerate(new_manifest):
+                    if name in old_map:
+                        adapted[:, new_i] = buf[:, old_map[name]]
+            else:
+                common = min(buf.shape[1], param.shape[1])
+                adapted[:, :common] = buf[:, :common]
+            p_state[buf_name] = adapted
     return opt_state_dict
 
 
@@ -274,15 +331,18 @@ class BaseCheckpointManager(abc.ABC):
                     opt_sd = _adapt_optimizer_state_for_surgery(
                         opt_sd,
                         optimizer=optimizer,
+                        stem_param=raw_model.input_block.stem_conv.weight,
                         old_manifest=old_manifest,
                         new_manifest=raw_model.pipeline.channel_manifest,
                     )
+                saved_groups = opt_sd.get("param_groups", [])
+                if len(saved_groups) == len(optimizer.param_groups):
+                    for live_pg, saved_pg in zip(optimizer.param_groups, saved_groups):
+                        for hw_key in ("fused", "foreach", "capturable", "differentiable"):
+                            if hw_key in live_pg:
+                                saved_pg[hw_key] = live_pg[hw_key]
                 optimizer.load_state_dict(opt_sd)
-                target_dev = torch.device(device)
-                for p_state in optimizer.state.values():
-                    for k, v in list(p_state.items()):
-                        if torch.is_tensor(v):
-                            p_state[k] = v.to(device=target_dev)
+                align_optimizer_and_grads(optimizer)
             except Exception as exc:
                 logger.warning("Optimizer state incompatible (continuing with fresh moments): %s", exc)
 

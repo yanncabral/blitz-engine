@@ -5,6 +5,7 @@ from checkpoint_manager.base import (
     BaseCheckpointManager,
     LocalCheckpointManager,
     ResumeState,
+    align_optimizer_and_grads,
     unwrap_model,
 )
 from checkpoint_manager.huggingface import (
@@ -22,6 +23,7 @@ __all__ = [
     "HuggingFaceCheckpointManager",
     "LocalCheckpointManager",
     "ResumeState",
+    "align_optimizer_and_grads",
     "download_inference_artifacts",
     "unwrap_model",
 ]
