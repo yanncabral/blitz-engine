@@ -59,7 +59,6 @@ CLASSIC_19_FEATURES: tuple[str, ...] = (
 DEFAULT_FEATURES: tuple[str, ...] = (
     "castling_rights",
     "en_passant",
-    "is_black",
     "edge_plane",
     "game_phase",
     "pinned_pieces",

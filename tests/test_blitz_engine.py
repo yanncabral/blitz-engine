@@ -70,7 +70,7 @@ def test_lichess_divider_phases_and_bounds() -> None:
 
     x_pgn = pgn_to_inputs(SAMPLE_PGN)
     assert x_pgn.ndim == 4
-    assert x_pgn.shape[1:] == (26, 8, 8)
+    assert x_pgn.shape[1:] == (25, 8, 8)
     assert x_pgn.shape[0] == 32
 
 
@@ -82,13 +82,9 @@ def test_color_canonical_symmetry_and_features() -> None:
     w_t = fen_to_input(w_fen, pipe)
     b_t = fen_to_input(b_fen, pipe)
 
-    is_black_idx = pipe.channel_manifest.index("feat:IsBlackFeature:is_black")
+    # Without `is_black`, ALL 25 default channels are 100% color-symmetric!
     for ch_idx, ch_name in enumerate(pipe.channel_manifest):
-        if ch_idx == is_black_idx:
-            assert torch.all(w_t[ch_idx] == 0.0)
-            assert torch.all(b_t[ch_idx] == 1.0)
-        else:
-            assert torch.allclose(w_t[ch_idx], b_t[ch_idx]), f"Asymmetry in channel {ch_name}"
+        assert torch.allclose(w_t[ch_idx], b_t[ch_idx]), f"Asymmetry in channel {ch_name}"
 
     us_pin_idx = pipe.channel_manifest.index("feat:PinnedPiecesFeature:us")
     assert w_t[us_pin_idx, 2, 2].item() == 1.0
@@ -168,27 +164,27 @@ def test_dory_weight_surgery_zero_init_invariant() -> None:
     cfg_19 = BlitzEngineConfig(feature_names=list(CLASSIC_19_FEATURES), channels=64)
     model_19 = BlitzEngine(cfg_19).eval()
 
-    cfg_26 = BlitzEngineConfig(feature_names=list(DEFAULT_FEATURES), channels=64)
-    model_26 = BlitzEngine(cfg_26).eval()
+    cfg_25 = BlitzEngineConfig(feature_names=list(DEFAULT_FEATURES), channels=64)
+    model_25 = BlitzEngine(cfg_25).eval()
 
     compiled_sd = {f"_orig_mod.{k}": v.clone() for k, v in model_19.state_dict().items()}
-    report = model_26.load_compatible_state_dict(
+    report = model_25.load_compatible_state_dict(
         compiled_sd, old_channel_manifest=cfg_19.channel_manifest
     )
     assert report["performed_surgery"] is True
-    assert report["preserved_channels"] == 19
+    assert report["preserved_channels"] == 18
     assert len(report["new_zero_init_channels"]) == 7  # type: ignore[arg-type]
 
     fen = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"
     x19 = fen_to_input(fen, model_19.pipeline).unsqueeze(0)
-    x26 = fen_to_input(fen, model_26.pipeline).unsqueeze(0)
+    x25 = fen_to_input(fen, model_25.pipeline).unsqueeze(0)
 
     with torch.no_grad():
         for loops in (1, 2, 3, 4):
             p19, v19 = model_19(x19, num_loops=loops)
-            p26, v26 = model_26(x26, num_loops=loops)
-            assert torch.allclose(p19, p26, atol=1e-5)
-            assert torch.allclose(v19, v26, atol=1e-5)
+            p25, v25 = model_25(x25, num_loops=loops)
+            assert torch.allclose(p19, p25, atol=1e-5)
+            assert torch.allclose(v19, v25, atol=1e-5)
 
 
 def test_checkpoint_manager_hierarchy_and_standalone_train(tmp_path: Path) -> None:
