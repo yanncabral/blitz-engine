@@ -35,6 +35,7 @@ from lczero import (
     Lc0TeacherNet,
     encode_lc0_112_planes,
     ensure_lc0_weights,
+    legal_move_mask,
     load_lc0_teacher,
 )
 from train import (
@@ -104,8 +105,8 @@ def pgn_to_tensors(
 # ============================================================================
 
 
-class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Streams paired `(student_Cx8x8, lc0_112x8x8)` tensors with exact offset resume & sharding."""
+class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
+    """Streams paired `(student_Cx8x8, lc0_112x8x8, legal_mask_1858)` tensors with exact resume."""
 
     def __init__(
         self,
@@ -139,21 +140,26 @@ class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tens
         worker_id = winfo.id if winfo is not None else 0
         return self.rank * num_workers + worker_id, self.world_size * num_workers
 
-    def _encode_single_board(self, board: chess.Board) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_single_board(
+        self, board: chess.Board
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx = FeatureContext(game_phase=LichessDivider.classify_board(board))
         s_np = self.pipeline.encode_board(board, ctx=ctx)
         t_np = encode_lc0_112_planes(board, input_format=self.lc0_input_format)
-        return torch.from_numpy(s_np), torch.from_numpy(t_np)
+        mask = legal_move_mask(board)
+        return torch.from_numpy(s_np), torch.from_numpy(t_np), mask
 
     def _iter_local_file(
         self, path: Path, shard_id: int, total_shards: int
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         suffix = path.suffix.lower()
         idx = 0
         while True:
             if suffix == ".pgn":
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     for sample in iter_pgn_positions(f, include_terminal=False):
+                        if sample.board.is_game_over():
+                            continue
                         if idx >= self.start_offset and (idx % total_shards) == shard_id:
                             ctx = FeatureContext(
                                 game_phase=sample.game_phase, ply_index=sample.ply_index
@@ -162,7 +168,11 @@ class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tens
                             t_np = encode_lc0_112_planes(
                                 sample.history, input_format=self.lc0_input_format
                             )
-                            yield torch.from_numpy(s_np), torch.from_numpy(t_np)
+                            yield (
+                                torch.from_numpy(s_np),
+                                torch.from_numpy(t_np),
+                                legal_move_mask(sample.board),
+                            )
                         idx += 1
             else:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -183,7 +193,7 @@ class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tens
 
     def _iter_hf_streaming(
         self, shard_id: int, total_shards: int
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         from datasets import load_dataset
 
         token = (os.environ.get("HF_TOKEN") or "").strip() or None
@@ -226,11 +236,15 @@ class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tens
                     t_np = encode_lc0_112_planes(
                         sample.history, input_format=self.lc0_input_format
                     )
-                    yield torch.from_numpy(s_np), torch.from_numpy(t_np)
+                    yield (
+                        torch.from_numpy(s_np),
+                        torch.from_numpy(t_np),
+                        legal_move_mask(sample.board),
+                    )
 
     def _iter_selfgen(
         self, shard_id: int, total_shards: int
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         rng = random.Random(self.seed + shard_id * 100_003 + self.start_offset)
         while True:
             board = chess.Board()
@@ -253,9 +267,13 @@ class DistillChessIterableDataset(IterableDataset[tuple[torch.Tensor, torch.Tens
                 ctx = FeatureContext(game_phase=division.phase_at(idx), ply_index=idx)
                 s_np = self.pipeline.encode_board(boards[idx], ctx=ctx)
                 t_np = encode_lc0_112_planes(hist, input_format=self.lc0_input_format)
-                yield torch.from_numpy(s_np), torch.from_numpy(t_np)
+                yield (
+                    torch.from_numpy(s_np),
+                    torch.from_numpy(t_np),
+                    legal_move_mask(boards[idx]),
+                )
 
-    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         shard_id, total_shards = self._shard_info()
         if self.data_path:
             yield from self._iter_local_file(Path(self.data_path), shard_id, total_shards)
@@ -288,13 +306,26 @@ def compute_distillation_loss(
     teacher_policy: torch.Tensor,
     teacher_wdl: torch.Tensor,
     *,
+    legal_mask: torch.Tensor | None = None,
     temperature: float = 2.0,
     wdl_alpha: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute Policy KL (scaled by `T^2`) + `alpha *` Value WDL KL in float32 precision."""
+    """Compute legal-move Policy KL (scaled by `T^2`) + `alpha *` Value WDL KL in float32.
+
+    Lc0 networks only train on legal moves, leaving illegal move logits uncalibrated.
+    Masking illegal moves to `-1e9` before `softmax` / `log_softmax` focuses 100% of
+    the distillation gradient on the legal moves while staying NaN-free.
+    """
     t = float(temperature)
-    s_pol_logp = F.log_softmax(student_policy.float() / t, dim=-1)
-    t_pol_prob = F.softmax(teacher_policy.float() / t, dim=-1)
+    s_pol = student_policy.float()
+    t_pol = teacher_policy.float()
+    if legal_mask is not None:
+        illegal = ~legal_mask
+        s_pol = s_pol.masked_fill(illegal, -1e9)
+        t_pol = t_pol.masked_fill(illegal, -1e9)
+
+    s_pol_logp = F.log_softmax(s_pol / t, dim=-1)
+    t_pol_prob = F.softmax(t_pol / t, dim=-1)
     policy_loss = F.kl_div(s_pol_logp, t_pol_prob, reduction="batchmean") * (t * t)
 
     s_wdl_logp = F.log_softmax(student_wdl.float(), dim=-1)
@@ -393,9 +424,10 @@ class Lc0DistillObjective(TrainingObjective):
         hw: HardwareProfile,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         teacher = self._ensure_teacher_loaded(hw)
-        student_x, lc0_x = batch
+        student_x, lc0_x, legal_mask = batch
         student_x = move_input_tensor(student_x, hw)
         lc0_x = move_input_tensor(lc0_x, hw)
+        legal_mask = legal_mask.to(hw.device, non_blocking=True)
 
         amp_device = "cuda" if hw.use_cuda else "cpu"
         with torch.no_grad(), torch.amp.autocast(
@@ -412,6 +444,7 @@ class Lc0DistillObjective(TrainingObjective):
                 student_wdl,
                 teacher_pol,
                 teacher_wdl,
+                legal_mask=legal_mask,
                 temperature=self.temperature,
                 wdl_alpha=self.wdl_alpha,
             )

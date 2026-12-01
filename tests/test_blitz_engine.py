@@ -13,7 +13,7 @@ from checkpoint_manager import (
     HuggingFaceCheckpointManager,
     LocalCheckpointManager,
 )
-from distill import fen_to_tensors, main as distill_main
+from distill import compute_distillation_loss, fen_to_tensors, main as distill_main
 from features import (
     CLASSIC_19_FEATURES,
     DEFAULT_FEATURES,
@@ -290,6 +290,27 @@ def test_native_bf16_detection_t4_vs_ampere(monkeypatch) -> None:
     assert a100_hw.amp_dtype == torch.bfloat16
     assert a100_hw.use_scaler is False
     assert a100_hw.micro_batch_size == 2048
+
+
+def test_distillation_loss_masks_illegal_moves_nan_free() -> None:
+    board = chess.Board()
+    mask = legal_move_mask(board).unsqueeze(0)
+    s_pol = torch.zeros((1, NUM_POLICY_MOVES), requires_grad=True)
+    t_pol = torch.randn((1, NUM_POLICY_MOVES)) * 3.0
+    s_wdl = torch.zeros((1, 3), requires_grad=True)
+    t_wdl = torch.tensor([[1.0, 2.0, 0.5]])
+
+    loss, pol_l, val_l = compute_distillation_loss(
+        s_pol, s_wdl, t_pol, t_wdl, legal_mask=mask, temperature=2.0, wdl_alpha=0.5
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(pol_l) and torch.isfinite(val_l)
+    assert s_pol.grad is not None
+    assert torch.isfinite(s_pol.grad).all()
+    # Illegal moves must receive zero gradient so 100% capacity goes to legal moves
+    assert torch.all(s_pol.grad[0][~mask[0]] == 0.0)
+    assert torch.any(s_pol.grad[0][mask[0]] != 0.0)
 
 
 def test_real_lc0_teacher_and_end_to_end_distill_resume_and_infer(tmp_path: Path) -> None:
