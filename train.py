@@ -52,7 +52,7 @@ from features import (
     iter_pgn_positions,
 )
 from lczero.policy_map import move_to_lc0_index
-from model import BlitzEngine, BlitzEngineConfig
+from model import BlitzEngine, BlitzEngineConfig, supports_native_bf16
 
 logging.basicConfig(
     level=logging.INFO,
@@ -115,7 +115,7 @@ def detect_hardware_profile(
         vram_gb = props.total_memory / (1024**3)
         gpu_name = props.name
 
-        bf16_ok = bool(torch.cuda.is_bf16_supported())
+        bf16_ok = supports_native_bf16(local_rank)
         amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
         use_scaler = not bf16_ok
 

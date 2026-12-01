@@ -27,6 +27,25 @@ from features import DEFAULT_FEATURES, FeaturePipeline
 from lczero.policy_map import NUM_POLICY_MOVES
 
 
+def supports_native_bf16(device: torch.device | int | None = None) -> bool:
+    """Return True only when the CUDA/ROCm GPU supports bfloat16 natively (Ampere sm_80+ / ROCm)."""
+    if not torch.cuda.is_available():
+        return False
+    if torch.version.hip:
+        return True
+    idx = (
+        device.index if isinstance(device, torch.device) and device.index is not None
+        else (device if isinstance(device, int) else torch.cuda.current_device())
+    )
+    props = torch.cuda.get_device_properties(idx)
+    if getattr(props, "major", 0) < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def strip_compiled_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Strip `_orig_mod.` (`torch.compile`) and `module.` (`DDP`) prefixes cleanly."""
     cleaned: dict[str, torch.Tensor] = {}

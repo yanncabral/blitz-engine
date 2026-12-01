@@ -40,8 +40,8 @@ from lczero import (
     load_lc0_teacher,
     move_to_lc0_index,
 )
-from model import BlitzEngine, BlitzEngineConfig
-from train import main as train_main
+from model import BlitzEngine, BlitzEngineConfig, supports_native_bf16
+from train import detect_hardware_profile, main as train_main
 
 
 SAMPLE_PGN = """
@@ -249,6 +249,51 @@ def test_checkpoint_manager_hierarchy_and_standalone_train(tmp_path: Path) -> No
     mgr.close()
     assert (ckpt_dir / "latest.pt").exists()
     assert (ckpt_dir / "step_000003.pt").exists()
+
+
+def test_native_bf16_detection_t4_vs_ampere(monkeypatch) -> None:
+    class _FakeProps:
+        def __init__(self, major: int, minor: int, name: str, total_memory: int) -> None:
+            self.major = major
+            self.minor = minor
+            self.name = name
+            self.total_memory = total_memory
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _idx: None)
+    monkeypatch.setattr(torch.version, "hip", None)
+
+    # Tesla T4 (sm_75): must fall back to float16 + GradScaler even if emulated bf16 reports True
+    cur_major = [7]
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: _FakeProps(
+            cur_major[0],
+            5 if cur_major[0] == 7 else 0,
+            "Tesla T4" if cur_major[0] == 7 else "NVIDIA A100-SXM4-40GB",
+            (15 if cur_major[0] == 7 else 40) * 1024**3,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: True if including_emulation else (cur_major[0] >= 8),
+    )
+    assert supports_native_bf16(0) is False
+    t4_hw = detect_hardware_profile()
+    assert t4_hw.amp_dtype == torch.float16
+    assert t4_hw.use_scaler is True
+    assert t4_hw.micro_batch_size == 512
+
+    # NVIDIA L4 / A100 (sm_80+): must select native bfloat16 without GradScaler
+    cur_major[0] = 8
+    assert supports_native_bf16(0) is True
+    a100_hw = detect_hardware_profile()
+    assert a100_hw.amp_dtype == torch.bfloat16
+    assert a100_hw.use_scaler is False
+    assert a100_hw.micro_batch_size == 2048
 
 
 def test_real_lc0_teacher_and_end_to_end_distill_resume_and_infer(tmp_path: Path) -> None:

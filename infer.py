@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from checkpoint_manager import download_inference_artifacts
 from features import FeatureContext, GamePhase, LichessDivider
 from lczero import lc0_index_to_move, legal_move_mask, move_to_lc0_index
-from model import BlitzEngine, BlitzEngineConfig
+from model import BlitzEngine, BlitzEngineConfig, supports_native_bf16
 
 
 @dataclasses.dataclass
@@ -72,7 +72,7 @@ class BlitzInferenceEngine:
         self.pipeline = model.pipeline
 
         if self.use_cuda and use_half_precision:
-            self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            self.dtype = torch.bfloat16 if supports_native_bf16(self.device) else torch.float16
         else:
             self.dtype = torch.float32
 
